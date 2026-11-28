@@ -385,7 +385,7 @@ def take_photo(save=True):
     return name, data
 
 
-def _stitch_frames(jpeg_list, labels):
+def _stitch_frames(jpeg_list, labels, cols=None):
     try:
         import cv2
         import numpy as np
@@ -405,7 +405,10 @@ def _stitch_frames(jpeg_list, labels):
         cv2.putText(tile, label, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         tiles.append(tile)
     n = len(tiles)
-    if n == 1:
+    if cols is not None:
+        cols = max(1, int(cols))
+        rows = (n + cols - 1) // cols
+    elif n == 1:
         rows, cols = 1, 1
     elif n == 2:
         rows, cols = 1, 2
@@ -442,10 +445,13 @@ TURBOPI_GUIDE = """# TurboPi On-Car MCP Guide
 ## Recommended Workflow
 1. **Observe**: call `car_get_state` and `car_take_photo(save=false)` (in-memory, preserves SD space).
    - Or call `car_look_around(tilt_us=1400)` for a stationary 3-view (left/center/right) gimbal sweep without moving wheels.
+   - Or call `car_look_grid(pans=[1900,1500,1100], tilts=[1300,1650], stitch=true)` for a stationary multi-row pan/tilt grid sweep without moving wheels.
    - Or call `car_scan_surroundings(steps=4, stitch=true)` for an in-place rotational scan stitched into a single labeled grid image (or `stitch=false` for individual frames).
+   - Or call `car_find_open_path(steps=6, stitch=true)` for a 360-degree rotational scan that also ranks directions by `sonar_mm` (`ranked_by_sonar`, `top_open_steps`).
 2. **Move**:
    - Use `car_move(vx=..., wz=..., duration_s=...)` for single bounded steps.
    - Use `car_approach(stop_sonar_mm=500, vx=0.20, wz_trim=-0.15, max_duration_s=5.0, capture_at_end=true)` for closed-loop sonar-guided forward approach (stops cleanly at `stop_sonar_mm >= 220` before the 200 mm hard interlock).
+   - Use `car_explore_step(stop_sonar_mm=450, vx=0.25, wz_trim=-0.15, max_duration_s=4.0, tilt_us=1400, stitch=true)` to approach forward and immediately run a 3-angle left/center/right gimbal sweep in one call.
    - Use `car_run_sequence(steps=[{vx, wz, duration_s}, ...], pause_s=0.08, capture_at_end=true)` for multi-step open-loop maneuvers (aborts remaining steps immediately on any interlock).
 3. **Observe**: call `car_take_photo(save=false)` and `car_get_state` to verify the new pose and sonar distance.
 """
@@ -588,6 +594,61 @@ MCP_TOOLS = [
                 "capture_at_end": {"type": "boolean", "default": True},
             },
             "required": ["steps"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_explore_step",
+        "description": "Closed-loop forward approach (like car_approach) followed by a 3-angle gimbal sweep (left 1900, center 1500, right 1100 at tilt_us) stitched into a 1x3 grid when stitch=true, resetting gimbal to (1500, 1500).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_duration_s": {"type": "number", "minimum": 0.3, "maximum": 8.0, "default": 4.0},
+                "stop_sonar_mm": {"type": "integer", "minimum": 220, "maximum": 3000, "default": 450},
+                "vx": {"type": "number", "minimum": 0.05, "maximum": 0.25, "default": 0.25},
+                "wz_trim": {"type": "number", "minimum": -0.50, "maximum": 0.50, "default": -0.15},
+                "tilt_us": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX, "default": 1400},
+                "stitch": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_find_open_path",
+        "description": "In-place rotational scan (steps=2..8, default 6) that ranks all directions by sonar_mm descending (ranked_by_sonar, top_open_steps) and returns stitched (or individual) labeled frames, resetting gimbal to (1500, 1500).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {"type": "integer", "minimum": 2, "maximum": 8, "default": 6},
+                "tilt_us": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX, "default": 1400},
+                "step_duration_s": {"type": "number", "minimum": 0.3, "maximum": 2.5},
+                "stitch": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_look_grid",
+        "description": "Stationary multi-angle pan/tilt gimbal sweep (no wheel movement) across tilts x pans, capturing in-memory JPEG frames (stitched into len(tilts)xlen(pans) grid when stitch=true), then resetting gimbal to (1500, 1500).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pans": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX},
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "default": [1900, 1500, 1100],
+                },
+                "tilts": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX},
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "default": [1300, 1650],
+                },
+                "stitch": {"type": "boolean", "default": True},
+            },
             "additionalProperties": False,
         },
     },
@@ -840,6 +901,100 @@ class H(BaseHTTPRequestHandler):
                 STATE[axis] = us
         return True
 
+    def _pack_image_content(self, raw_jpegs, labels, stitch, cols=None):
+        """Build MCP image content list (stitched grid or individual frames) and metadata."""
+        meta_updates = {}
+        if stitch and raw_jpegs:
+            stitched = _stitch_frames(raw_jpegs, labels, cols=cols)
+            if stitched is not None:
+                meta_updates["stitched"] = True
+                meta_updates["stitched_bytes"] = len(stitched)
+                return [{
+                    "type": "image",
+                    "data": base64.b64encode(stitched).decode("ascii"),
+                    "mimeType": "image/jpeg",
+                }], meta_updates
+            meta_updates["stitched"] = False
+            meta_updates["stitch_fallback"] = True
+        content = [
+            {
+                "type": "image",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "mimeType": "image/jpeg",
+            }
+            for raw in raw_jpegs
+        ]
+        return content, meta_updates
+
+    def _parse_scan_args(self, args, default_steps=4, default_stitch=False):
+        """Validate and normalize rotational scan arguments."""
+        raw_steps = args.get("steps")
+        try:
+            steps = default_steps if raw_steps is None else int(float(raw_steps))
+        except Exception:
+            return None, self._mcp_tool_text({"error": "invalid steps"}, is_error=True)
+        if not (2 <= steps <= 8):
+            return None, self._mcp_tool_text({"error": "steps must be 2..8", "steps": steps}, is_error=True)
+
+        raw_tilt = args.get("tilt_us")
+        try:
+            tilt_us = 1400 if raw_tilt is None else int(float(raw_tilt))
+        except Exception:
+            return None, self._mcp_tool_text({"error": "invalid tilt_us"}, is_error=True)
+        if not (SERVO_MIN <= tilt_us <= SERVO_MAX):
+            return None, self._mcp_tool_text({"error": f"tilt_us must be {SERVO_MIN}..{SERVO_MAX}", "tilt_us": tilt_us}, is_error=True)
+
+        raw_dur = args.get("step_duration_s")
+        if raw_dur is None:
+            step_duration_s = round(min(2.5, max(0.4, 6.2 / steps)), 2)
+        else:
+            try:
+                step_duration_s = float(raw_dur)
+            except Exception:
+                return None, self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
+            if step_duration_s != step_duration_s:
+                return None, self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
+        step_duration_s = round(max(0.3, min(2.5, step_duration_s)), 2)
+        stitch = default_stitch if args.get("stitch") is None else bool(args.get("stitch"))
+        return (steps, tilt_us, step_duration_s, stitch), None
+
+    def _run_scan_surroundings(self, steps, tilt_us, step_duration_s):
+        """Execute in-place rotational scan, always resetting gimbal to (1500, 1500)."""
+        raw_jpegs = []
+        labels = []
+        frames = []
+        stopped_reason = None
+        try:
+            if not self._set_gimbal_pair(1500, tilt_us):
+                raise RuntimeError("servo publisher unavailable")
+            for i in range(steps):
+                time.sleep(0.25)
+                _, data = take_photo(save=False)
+                with LOCK:
+                    sonar = STATE["sonar"]
+                    battery = STATE["battery"]
+                approx_deg = round(i * 360.0 / steps, 1)
+                raw_jpegs.append(data)
+                labels.append(f"#{i} {int(round(approx_deg))}deg sonar:{sonar if sonar is not None else 'na'}mm")
+                frames.append({
+                    "step": i,
+                    "approx_deg": approx_deg,
+                    "sonar_mm": sonar,
+                    "battery_mv": battery,
+                    "bytes": len(data),
+                })
+                if i < steps - 1:
+                    mv = ROBOT.move_for(0.0, 1.60, step_duration_s)
+                    if not mv.get("ok"):
+                        stopped_reason = mv.get("stopped_reason", "interrupted")
+                        break
+        finally:
+            try:
+                self._set_gimbal_pair(1500, 1500)
+            except Exception:
+                pass
+        return raw_jpegs, labels, frames, stopped_reason
+
     def _mcp_call_tool(self, name, args):
         if not isinstance(args, dict):
             return self._mcp_tool_text({"error": "arguments must be an object"}, is_error=True)
@@ -990,76 +1145,17 @@ class H(BaseHTTPRequestHandler):
             if STATE["estopped"]:
                 return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
 
-            raw_steps = args.get("steps")
-            try:
-                steps = 4 if raw_steps is None else int(float(raw_steps))
-            except Exception:
-                return self._mcp_tool_text({"error": "invalid steps"}, is_error=True)
-            if not (2 <= steps <= 8):
-                return self._mcp_tool_text({"error": "steps must be 2..8", "steps": steps}, is_error=True)
+            parsed, err = self._parse_scan_args(args, default_steps=4, default_stitch=False)
+            if err is not None:
+                return err
+            steps, tilt_us, step_duration_s, stitch = parsed
 
-            raw_tilt = args.get("tilt_us")
             try:
-                tilt_us = 1400 if raw_tilt is None else int(float(raw_tilt))
-            except Exception:
-                return self._mcp_tool_text({"error": "invalid tilt_us"}, is_error=True)
-            if not (SERVO_MIN <= tilt_us <= SERVO_MAX):
-                return self._mcp_tool_text({"error": f"tilt_us must be {SERVO_MIN}..{SERVO_MAX}", "tilt_us": tilt_us}, is_error=True)
-
-            raw_dur = args.get("step_duration_s")
-            if raw_dur is None:
-                step_duration_s = round(min(2.5, max(0.4, 6.2 / steps)), 2)
-            else:
-                try:
-                    step_duration_s = float(raw_dur)
-                except Exception:
-                    return self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
-                if step_duration_s != step_duration_s:
-                    return self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
-            step_duration_s = round(max(0.3, min(2.5, step_duration_s)), 2)
-
-            stitch = bool(args.get("stitch", False))
-            content = []
-            raw_jpegs = []
-            labels = []
-            frames = []
-            stopped_reason = None
-            try:
-                if not self._set_gimbal_pair(1500, tilt_us):
-                    return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
-                for i in range(steps):
-                    time.sleep(0.25)
-                    _, data = take_photo(save=False)
-                    with LOCK:
-                        sonar = STATE["sonar"]
-                        battery = STATE["battery"]
-                    approx_deg = round(i * 360.0 / steps, 1)
-                    raw_jpegs.append(data)
-                    labels.append(f"#{i} {int(round(approx_deg))}deg sonar:{sonar if sonar is not None else 'na'}mm")
-                    content.append({
-                        "type": "image",
-                        "data": base64.b64encode(data).decode("ascii"),
-                        "mimeType": "image/jpeg",
-                    })
-                    frames.append({
-                        "step": i,
-                        "approx_deg": approx_deg,
-                        "sonar_mm": sonar,
-                        "battery_mv": battery,
-                        "bytes": len(data),
-                    })
-                    if i < steps - 1:
-                        mv = ROBOT.move_for(0.0, 1.60, step_duration_s)
-                        if not mv.get("ok"):
-                            stopped_reason = mv.get("stopped_reason", "interrupted")
-                            break
+                raw_jpegs, labels, frames, stopped_reason = self._run_scan_surroundings(steps, tilt_us, step_duration_s)
+            except RuntimeError as e:
+                return self._mcp_tool_text({"error": str(e)}, is_error=True)
             except Exception as e:
                 return self._mcp_tool_text({"error": f"car_scan_surroundings failed: {type(e).__name__}: {e}"}, is_error=True)
-            finally:
-                try:
-                    self._set_gimbal_pair(1500, 1500)
-                except Exception:
-                    pass
 
             meta = {
                 "steps_requested": steps,
@@ -1070,19 +1166,8 @@ class H(BaseHTTPRequestHandler):
             }
             if stopped_reason is not None:
                 meta["stopped_reason"] = stopped_reason
-            if stitch and raw_jpegs:
-                stitched = _stitch_frames(raw_jpegs, labels)
-                if stitched is not None:
-                    content = [{
-                        "type": "image",
-                        "data": base64.b64encode(stitched).decode("ascii"),
-                        "mimeType": "image/jpeg",
-                    }]
-                    meta["stitched"] = True
-                    meta["stitched_bytes"] = len(stitched)
-                else:
-                    meta["stitched"] = False
-                    meta["stitch_fallback"] = True
+            content, stitch_meta = self._pack_image_content(raw_jpegs, labels, stitch)
+            meta.update(stitch_meta)
             content.append({
                 "type": "text",
                 "text": json.dumps(meta, ensure_ascii=False),
@@ -1191,6 +1276,183 @@ class H(BaseHTTPRequestHandler):
                     meta["photo_bytes"] = len(data)
                 except Exception as e:
                     meta["photo_error"] = f"{type(e).__name__}: {e}"
+            content.append({
+                "type": "text",
+                "text": json.dumps(meta, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_explore_step":
+            if STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
+            try:
+                max_duration_s = 4.0 if args.get("max_duration_s") is None else float(args["max_duration_s"])
+                stop_sonar_mm = 450 if args.get("stop_sonar_mm") is None else int(round(float(args["stop_sonar_mm"])))
+                vx = 0.25 if args.get("vx") is None else float(args["vx"])
+                wz_trim = -0.15 if args.get("wz_trim") is None else float(args["wz_trim"])
+                tilt_us = 1400 if args.get("tilt_us") is None else int(float(args["tilt_us"]))
+                stitch = True if args.get("stitch") is None else bool(args["stitch"])
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"invalid explore_step args: {e}"}, is_error=True)
+            if not (SERVO_MIN <= tilt_us <= SERVO_MAX):
+                return self._mcp_tool_text({"error": f"tilt_us must be {SERVO_MIN}..{SERVO_MAX}", "tilt_us": tilt_us}, is_error=True)
+
+            try:
+                move_result = ROBOT.approach(stop_sonar_mm, vx, wz_trim, max_duration_s)
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"invalid explore_step approach args: {e}"}, is_error=True)
+
+            if move_result.get("stopped_reason") == "estopped" or STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True, "move_result": move_result}, is_error=True)
+
+            raw_jpegs = []
+            labels = []
+            look_frames = []
+            try:
+                for label, pan_us in (("left", 1900), ("center", 1500), ("right", 1100)):
+                    if not self._set_gimbal_pair(pan_us, tilt_us):
+                        return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
+                    time.sleep(0.38)
+                    _, data = take_photo(save=False)
+                    with LOCK:
+                        sonar = STATE["sonar"]
+                        battery = STATE["battery"]
+                    raw_jpegs.append(data)
+                    labels.append(f"{label} s:{sonar if sonar is not None else 'na'}mm")
+                    look_frames.append({
+                        "label": label,
+                        "pan_us": pan_us,
+                        "tilt_us": tilt_us,
+                        "sonar_mm": sonar,
+                        "battery_mv": battery,
+                        "bytes": len(data),
+                    })
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"car_explore_step failed: {type(e).__name__}: {e}"}, is_error=True)
+            finally:
+                try:
+                    self._set_gimbal_pair(1500, 1500)
+                except Exception:
+                    pass
+
+            content, stitch_meta = self._pack_image_content(raw_jpegs, labels, stitch, cols=3)
+            meta = {
+                "move_result": move_result,
+                "look_frames": look_frames,
+                "tilt_us": tilt_us,
+            }
+            meta.update(stitch_meta)
+            content.append({
+                "type": "text",
+                "text": json.dumps(meta, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_find_open_path":
+            if STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
+
+            parsed, err = self._parse_scan_args(args, default_steps=6, default_stitch=True)
+            if err is not None:
+                return err
+            steps, tilt_us, step_duration_s, stitch = parsed
+
+            try:
+                raw_jpegs, labels, frames, stopped_reason = self._run_scan_surroundings(steps, tilt_us, step_duration_s)
+            except RuntimeError as e:
+                return self._mcp_tool_text({"error": str(e)}, is_error=True)
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"car_find_open_path failed: {type(e).__name__}: {e}"}, is_error=True)
+
+            ranked_by_sonar = [
+                {"step": f["step"], "approx_deg": f["approx_deg"], "sonar_mm": f["sonar_mm"]}
+                for f in sorted(
+                    frames,
+                    key=lambda f: f["sonar_mm"] if f["sonar_mm"] is not None else -1,
+                    reverse=True,
+                )
+            ]
+            top_open_steps = ranked_by_sonar[:2]
+
+            cols = 3 if steps in (3, 5, 6) else None
+            content, stitch_meta = self._pack_image_content(raw_jpegs, labels, stitch, cols=cols)
+            meta = {
+                "steps_requested": steps,
+                "steps_completed": len(frames),
+                "tilt_us": tilt_us,
+                "step_duration_s": step_duration_s,
+                "ranked_by_sonar": ranked_by_sonar,
+                "top_open_steps": top_open_steps,
+                "frames": frames,
+            }
+            if stopped_reason is not None:
+                meta["stopped_reason"] = stopped_reason
+            meta.update(stitch_meta)
+            content.append({
+                "type": "text",
+                "text": json.dumps(meta, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_look_grid":
+            raw_pans = args.get("pans")
+            raw_tilts = args.get("tilts")
+            try:
+                pans_in = [1900, 1500, 1100] if raw_pans is None else raw_pans
+                tilts_in = [1300, 1650] if raw_tilts is None else raw_tilts
+                if not isinstance(pans_in, list) or not (1 <= len(pans_in) <= 4):
+                    raise ValueError("pans must be an array of 1..4 integers")
+                if not isinstance(tilts_in, list) or not (1 <= len(tilts_in) <= 3):
+                    raise ValueError("tilts must be an array of 1..3 integers")
+                pans = [int(float(p)) for p in pans_in]
+                tilts = [int(float(t)) for t in tilts_in]
+                for p in pans:
+                    if not (SERVO_MIN <= p <= SERVO_MAX):
+                        raise ValueError(f"pan {p} out of range {SERVO_MIN}..{SERVO_MAX}")
+                for t in tilts:
+                    if not (SERVO_MIN <= t <= SERVO_MAX):
+                        raise ValueError(f"tilt {t} out of range {SERVO_MIN}..{SERVO_MAX}")
+                stitch = True if args.get("stitch") is None else bool(args["stitch"])
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"invalid look_grid args: {e}"}, is_error=True)
+
+            raw_jpegs = []
+            labels = []
+            frames = []
+            try:
+                for tilt_us in tilts:
+                    for pan_us in pans:
+                        if not self._set_gimbal_pair(pan_us, tilt_us):
+                            return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
+                        time.sleep(0.38)
+                        _, data = take_photo(save=False)
+                        with LOCK:
+                            sonar = STATE["sonar"]
+                            battery = STATE["battery"]
+                        raw_jpegs.append(data)
+                        labels.append(f"p{pan_us} t{tilt_us} s:{sonar if sonar is not None else 'na'}")
+                        frames.append({
+                            "pan_us": pan_us,
+                            "tilt_us": tilt_us,
+                            "sonar_mm": sonar,
+                            "battery_mv": battery,
+                            "bytes": len(data),
+                        })
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"car_look_grid failed: {type(e).__name__}: {e}"}, is_error=True)
+            finally:
+                try:
+                    self._set_gimbal_pair(1500, 1500)
+                except Exception:
+                    pass
+
+            content, stitch_meta = self._pack_image_content(raw_jpegs, labels, stitch, cols=len(pans))
+            meta = {
+                "pans": pans,
+                "tilts": tilts,
+                "frames": frames,
+            }
+            meta.update(stitch_meta)
             content.append({
                 "type": "text",
                 "text": json.dumps(meta, ensure_ascii=False),
