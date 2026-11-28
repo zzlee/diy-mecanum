@@ -241,6 +241,94 @@ class Robot(Node):
                 "battery": battery,
             }
 
+    def approach(self, stop_sonar_mm=500, vx=0.20, wz_trim=-0.15, max_duration_s=5.0):
+        raw_stop = float(stop_sonar_mm)
+        raw_vx = float(vx)
+        raw_wz = float(wz_trim)
+        raw_dur = float(max_duration_s)
+        for v in (raw_stop, raw_vx, raw_wz, raw_dur):
+            if v != v:
+                raise ValueError("NaN")
+
+        target_mm = max(220, min(3000, int(round(raw_stop))))
+        vx_c = max(0.05, min(0.25, raw_vx))
+        wz_c = max(-0.50, min(0.50, raw_wz))
+        max_dur = max(0.3, min(8.0, raw_dur))
+
+        with self._move_lock:
+            with LOCK:
+                if STATE["estopped"]:
+                    return {
+                        "ok": False, "stopped_reason": "estopped",
+                        "stop_sonar_mm": target_mm,
+                        "clamped": {"vx": vx_c, "vy": 0.0, "wz": wz_c, "max_duration_s": max_dur},
+                        "actual_duration_s": 0.0,
+                        "sonar": STATE["sonar"], "battery": STATE["battery"],
+                    }
+                if STATE["sonar"] is not None and STATE["sonar"] <= target_mm:
+                    return {
+                        "ok": True, "stopped_reason": "already_within_target",
+                        "stop_sonar_mm": target_mm,
+                        "clamped": {"vx": vx_c, "vy": 0.0, "wz": wz_c, "max_duration_s": max_dur},
+                        "actual_duration_s": 0.0,
+                        "sonar": STATE["sonar"], "battery": STATE["battery"],
+                    }
+                self._move_abort.clear()
+                now = time.monotonic()
+                STATE.update(armed=True, armed_at=now, last_beat=now,
+                             vx=vx_c, vy=0.0, wz=wz_c, reason="approach 執行中")
+                self.zero_left = 0
+
+            t0 = time.monotonic()
+            stopped_reason = "max_duration_reached"
+            try:
+                while True:
+                    elapsed = time.monotonic() - t0
+                    if elapsed >= max_dur:
+                        stopped_reason = "max_duration_reached"
+                        break
+                    with LOCK:
+                        if STATE["estopped"]:
+                            stopped_reason = "estopped"
+                            break
+                        if self._move_abort.is_set():
+                            stopped_reason = "interrupted"
+                            break
+                        sonar_now = STATE["sonar"]
+                        if sonar_now is not None:
+                            if sonar_now < SONAR_HOLD_MM:
+                                stopped_reason = "sonar_blocked"
+                                break
+                            if sonar_now <= target_mm:
+                                stopped_reason = "target_distance_reached"
+                                break
+                        STATE["last_beat"] = time.monotonic()
+                        STATE["armed"] = True
+                    time.sleep(min(0.05, max(0.0, max_dur - elapsed)))
+            except Exception as e:
+                stopped_reason = f"error:{type(e).__name__}"
+            finally:
+                actual_dur = round(time.monotonic() - t0, 3)
+                with LOCK:
+                    STATE["vx"] = 0.0
+                    STATE["vy"] = 0.0
+                    STATE["wz"] = 0.0
+                    STATE["armed"] = False
+                    self.zero_left = 20
+                    STATE["reason"] = f"approach 結束（{stopped_reason}）"
+                    sonar = STATE["sonar"]
+                    battery = STATE["battery"]
+
+            return {
+                "ok": stopped_reason in ("target_distance_reached", "already_within_target"),
+                "stopped_reason": stopped_reason,
+                "stop_sonar_mm": target_mm,
+                "clamped": {"vx": vx_c, "vy": 0.0, "wz": wz_c, "max_duration_s": max_dur},
+                "actual_duration_s": actual_dur,
+                "sonar": sonar,
+                "battery": battery,
+            }
+
     def publish_servo(self, servo_id, us, duration=0.6, times=3):
         if self.ServoMsg is None:
             return False
@@ -297,6 +385,44 @@ def take_photo(save=True):
     return name, data
 
 
+def _stitch_frames(jpeg_list, labels):
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    if not jpeg_list:
+        return None
+    tiles = []
+    for idx, raw in enumerate(jpeg_list):
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        tile = cv2.resize(img, (320, 240))
+        label = labels[idx] if idx < len(labels) else f"#{idx}"
+        cv2.rectangle(tile, (4, 4), (min(316, 12 + len(label) * 9), 28), (0, 0, 0), -1)
+        cv2.putText(tile, label, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(tile)
+    n = len(tiles)
+    if n == 1:
+        rows, cols = 1, 1
+    elif n == 2:
+        rows, cols = 1, 2
+    elif n <= 4:
+        rows, cols = 2, 2
+    elif n <= 6:
+        rows, cols = 2, 3
+    else:
+        rows, cols = 2, 4
+    canvas = np.zeros((rows * 240, cols * 320, 3), dtype=np.uint8)
+    for idx, tile in enumerate(tiles[: rows * cols]):
+        r, c = divmod(idx, cols)
+        canvas[r * 240 : (r + 1) * 240, c * 320 : (c + 1) * 320] = tile
+    ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else None
+
+
 MCP_PROTOCOLS = ("2025-03-26", "2024-11-05")
 
 TURBOPI_GUIDE = """# TurboPi On-Car MCP Guide
@@ -316,8 +442,11 @@ TURBOPI_GUIDE = """# TurboPi On-Car MCP Guide
 ## Recommended Workflow
 1. **Observe**: call `car_get_state` and `car_take_photo(save=false)` (in-memory, preserves SD space).
    - Or call `car_look_around(tilt_us=1400)` for a stationary 3-view (left/center/right) gimbal sweep without moving wheels.
-   - Or call `car_scan_surroundings(steps=4)` for an in-place rotational scan around the car.
-2. **Move**: call `car_move(vx=..., wz=..., duration_s=...)` with small increments.
+   - Or call `car_scan_surroundings(steps=4, stitch=true)` for an in-place rotational scan stitched into a single labeled grid image (or `stitch=false` for individual frames).
+2. **Move**:
+   - Use `car_move(vx=..., wz=..., duration_s=...)` for single bounded steps.
+   - Use `car_approach(stop_sonar_mm=500, vx=0.20, wz_trim=-0.15, max_duration_s=5.0, capture_at_end=true)` for closed-loop sonar-guided forward approach (stops cleanly at `stop_sonar_mm >= 220` before the 200 mm hard interlock).
+   - Use `car_run_sequence(steps=[{vx, wz, duration_s}, ...], pause_s=0.08, capture_at_end=true)` for multi-step open-loop maneuvers (aborts remaining steps immediately on any interlock).
 3. **Observe**: call `car_take_photo(save=false)` and `car_get_state` to verify the new pose and sonar distance.
 """
 
@@ -407,14 +536,58 @@ MCP_TOOLS = [
     },
     {
         "name": "car_scan_surroundings",
-        "description": "Perform an in-place rotational scan (steps=2..8, default 4) at fixed gimbal (1500, tilt_us), capturing N in-memory JPEG frames with sonar & battery, then resetting gimbal to (1500, 1500).",
+        "description": "Perform an in-place rotational scan (steps=2..8, default 4) at fixed gimbal (1500, tilt_us), capturing N in-memory JPEG frames (optionally stitched into a single labeled grid when stitch=true) with sonar & battery, then resetting gimbal to (1500, 1500).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "steps": {"type": "integer", "minimum": 2, "maximum": 8, "default": 4},
                 "tilt_us": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX, "default": 1400},
                 "step_duration_s": {"type": "number", "minimum": 0.3, "maximum": 2.5},
+                "stitch": {"type": "boolean", "default": False},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_approach",
+        "description": "Closed-loop forward approach until ultrasonic sonar <= stop_sonar_mm (clamped 220..3000, default 500) or max_duration_s (clamped 0.3..8.0, default 5.0), with yaw trim and optional end-of-move JPEG capture.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stop_sonar_mm": {"type": "integer", "minimum": 220, "maximum": 3000, "default": 500},
+                "vx": {"type": "number", "minimum": 0.05, "maximum": 0.25, "default": 0.20},
+                "wz_trim": {"type": "number", "minimum": -0.50, "maximum": 0.50, "default": -0.15},
+                "max_duration_s": {"type": "number", "minimum": 0.3, "maximum": 8.0, "default": 5.0},
+                "capture_at_end": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_run_sequence",
+        "description": "Execute a sequence of 1..10 bounded moves (vx, wz, duration_s) with pause_s between steps, aborting remaining steps immediately on any interlock, and optionally capturing one JPEG at the end.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "vx": {"type": "number", "minimum": -0.25, "maximum": 0.25},
+                            "wz": {"type": "number", "minimum": -1.60, "maximum": 1.60},
+                            "duration_s": {"type": "number", "minimum": 0.1, "maximum": 3.0},
+                        },
+                        "required": ["vx", "wz", "duration_s"],
+                        "additionalProperties": False,
+                    },
+                },
+                "pause_s": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.08},
+                "capture_at_end": {"type": "boolean", "default": True},
+            },
+            "required": ["steps"],
             "additionalProperties": False,
         },
     },
@@ -845,7 +1018,10 @@ class H(BaseHTTPRequestHandler):
                     return self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
             step_duration_s = round(max(0.3, min(2.5, step_duration_s)), 2)
 
+            stitch = bool(args.get("stitch", False))
             content = []
+            raw_jpegs = []
+            labels = []
             frames = []
             stopped_reason = None
             try:
@@ -857,6 +1033,9 @@ class H(BaseHTTPRequestHandler):
                     with LOCK:
                         sonar = STATE["sonar"]
                         battery = STATE["battery"]
+                    approx_deg = round(i * 360.0 / steps, 1)
+                    raw_jpegs.append(data)
+                    labels.append(f"#{i} {int(round(approx_deg))}deg sonar:{sonar if sonar is not None else 'na'}mm")
                     content.append({
                         "type": "image",
                         "data": base64.b64encode(data).decode("ascii"),
@@ -864,7 +1043,7 @@ class H(BaseHTTPRequestHandler):
                     })
                     frames.append({
                         "step": i,
-                        "approx_deg": round(i * 360.0 / steps, 1),
+                        "approx_deg": approx_deg,
                         "sonar_mm": sonar,
                         "battery_mv": battery,
                         "bytes": len(data),
@@ -891,6 +1070,127 @@ class H(BaseHTTPRequestHandler):
             }
             if stopped_reason is not None:
                 meta["stopped_reason"] = stopped_reason
+            if stitch and raw_jpegs:
+                stitched = _stitch_frames(raw_jpegs, labels)
+                if stitched is not None:
+                    content = [{
+                        "type": "image",
+                        "data": base64.b64encode(stitched).decode("ascii"),
+                        "mimeType": "image/jpeg",
+                    }]
+                    meta["stitched"] = True
+                    meta["stitched_bytes"] = len(stitched)
+                else:
+                    meta["stitched"] = False
+                    meta["stitch_fallback"] = True
+            content.append({
+                "type": "text",
+                "text": json.dumps(meta, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_approach":
+            if STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
+            try:
+                stop_sonar_mm = 500 if args.get("stop_sonar_mm") is None else int(round(float(args["stop_sonar_mm"])))
+                vx = 0.20 if args.get("vx") is None else float(args["vx"])
+                wz_trim = -0.15 if args.get("wz_trim") is None else float(args["wz_trim"])
+                max_duration_s = 5.0 if args.get("max_duration_s") is None else float(args["max_duration_s"])
+                capture_at_end = True if args.get("capture_at_end") is None else bool(args["capture_at_end"])
+                res = ROBOT.approach(stop_sonar_mm, vx, wz_trim, max_duration_s)
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"invalid approach args: {e}"}, is_error=True)
+
+            if res.get("stopped_reason") == "estopped":
+                return self._mcp_tool_text(res, is_error=True)
+
+            content = []
+            if capture_at_end:
+                time.sleep(0.2)
+                try:
+                    _, data = take_photo(save=False)
+                    content.append({
+                        "type": "image",
+                        "data": base64.b64encode(data).decode("ascii"),
+                        "mimeType": "image/jpeg",
+                    })
+                    res["photo_bytes"] = len(data)
+                except Exception as e:
+                    res["photo_error"] = f"{type(e).__name__}: {e}"
+            content.append({
+                "type": "text",
+                "text": json.dumps(res, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_run_sequence":
+            if STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
+            raw_steps = args.get("steps")
+            if not isinstance(raw_steps, list) or not (1 <= len(raw_steps) <= 10):
+                return self._mcp_tool_text({"error": "steps must be an array of 1..10 objects"}, is_error=True)
+            parsed_steps = []
+            try:
+                for idx, st in enumerate(raw_steps):
+                    if not isinstance(st, dict):
+                        raise ValueError(f"step {idx} must be an object")
+                    if "vx" not in st or "wz" not in st or "duration_s" not in st:
+                        raise ValueError(f"step {idx} requires vx, wz, duration_s")
+                    svx = clamp("vx", st["vx"])
+                    swz = clamp("wz", st["wz"])
+                    sdur = float(st["duration_s"])
+                    if sdur != sdur:
+                        raise ValueError("NaN")
+                    sdur = max(0.1, min(3.0, sdur))
+                    parsed_steps.append((svx, swz, sdur))
+                raw_pause = 0.08 if args.get("pause_s") is None else float(args["pause_s"])
+                if raw_pause != raw_pause:
+                    raise ValueError("NaN")
+                pause_s = max(0.0, min(1.0, raw_pause))
+                capture_at_end = True if args.get("capture_at_end") is None else bool(args["capture_at_end"])
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"invalid sequence args: {e}"}, is_error=True)
+
+            results = []
+            aborted = False
+            stopped_reason = "completed"
+            for idx, (svx, swz, sdur) in enumerate(parsed_steps):
+                mv = ROBOT.move_for(svx, swz, sdur)
+                results.append(mv)
+                if not mv.get("ok"):
+                    aborted = True
+                    stopped_reason = mv.get("stopped_reason", "interrupted")
+                    break
+                if idx < len(parsed_steps) - 1 and pause_s > 0.0:
+                    time.sleep(pause_s)
+
+            with LOCK:
+                sonar = STATE["sonar"]
+                battery = STATE["battery"]
+
+            meta = {
+                "steps_requested": len(parsed_steps),
+                "steps_completed": len(results),
+                "aborted": aborted,
+                "stopped_reason": stopped_reason,
+                "results": results,
+                "sonar": sonar,
+                "battery": battery,
+            }
+            content = []
+            if capture_at_end:
+                time.sleep(0.2)
+                try:
+                    _, data = take_photo(save=False)
+                    content.append({
+                        "type": "image",
+                        "data": base64.b64encode(data).decode("ascii"),
+                        "mimeType": "image/jpeg",
+                    })
+                    meta["photo_bytes"] = len(data)
+                except Exception as e:
+                    meta["photo_error"] = f"{type(e).__name__}: {e}"
             content.append({
                 "type": "text",
                 "text": json.dumps(meta, ensure_ascii=False),
