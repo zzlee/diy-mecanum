@@ -315,6 +315,8 @@ TURBOPI_GUIDE = """# TurboPi On-Car MCP Guide
 
 ## Recommended Workflow
 1. **Observe**: call `car_get_state` and `car_take_photo(save=false)` (in-memory, preserves SD space).
+   - Or call `car_look_around(tilt_us=1400)` for a stationary 3-view (left/center/right) gimbal sweep without moving wheels.
+   - Or call `car_scan_surroundings(steps=4)` for an in-place rotational scan around the car.
 2. **Move**: call `car_move(vx=..., wz=..., duration_s=...)` with small increments.
 3. **Observe**: call `car_take_photo(save=false)` and `car_get_state` to verify the new pose and sonar distance.
 """
@@ -389,6 +391,30 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {"action": {"type": "string", "enum": ["engage", "clear"]}},
             "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_look_around",
+        "description": "Sweep camera gimbal left (1900 us), center (1500 us), and right (1100 us) at tilt_us without moving wheels, capturing 3 in-memory JPEG frames plus sonar & battery, then resetting gimbal to (1500, 1500).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tilt_us": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX, "default": 1400},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "car_scan_surroundings",
+        "description": "Perform an in-place rotational scan (steps=2..8, default 4) at fixed gimbal (1500, tilt_us), capturing N in-memory JPEG frames with sonar & battery, then resetting gimbal to (1500, 1500).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {"type": "integer", "minimum": 2, "maximum": 8, "default": 4},
+                "tilt_us": {"type": "integer", "minimum": SERVO_MIN, "maximum": SERVO_MAX, "default": 1400},
+                "step_duration_s": {"type": "number", "minimum": 0.3, "maximum": 2.5},
+            },
             "additionalProperties": False,
         },
     },
@@ -508,183 +534,6 @@ class H(BaseHTTPRequestHandler):
         if p == "/mcp":
             return self._send(405, {"error": "Method Not Allowed"}, extra={"Allow": "POST"})
         return self._send(404, {"error": "not found"})
-
-    def _mcp_reply(self, req_id, result=None, error=None):
-        msg = {"jsonrpc": "2.0", "id": req_id}
-        if error is not None:
-            msg["error"] = error
-        else:
-            msg["result"] = result
-        return self._send(200, msg)
-
-    def _mcp_tool_text(self, obj, is_error=False):
-        return {"content": [{"type": "text", "text": json.dumps(obj, ensure_ascii=False)}],
-                "isError": is_error}
-
-    def _mcp_call_tool(self, name, args):
-        if not isinstance(args, dict):
-            return self._mcp_tool_text({"error": "arguments must be an object"}, is_error=True)
-
-        if name == "car_get_state":
-            d = self.state_json()
-            d["forward_blocked"] = (d["sonar"] is not None and d["sonar"] < SONAR_HOLD_MM)
-            return self._mcp_tool_text(d)
-
-        if name == "car_check_limits":
-            try:
-                out = {k: clamp(k, args.get(k, 0.0)) for k in ("vx", "vy", "wz")}
-            except Exception as e:
-                return self._mcp_tool_text({"error": f"invalid velocity: {e}"}, is_error=True)
-            if not STRAFE_ENABLED:
-                out["vy"] = 0.0
-            duty = {k: round(abs(v) * (DUTY["angular"] if k == "wz" else DUTY["linear"]), 1)
-                    for k, v in out.items()}
-            return self._mcp_tool_text({"applied": False, "clamped": out, "duty": duty})
-
-        if name == "car_take_photo":
-            save = bool(args.get("save", False))
-            try:
-                pname, data = take_photo(save=save)
-            except Exception as e:
-                return self._mcp_tool_text({"error": f"take_photo failed: {type(e).__name__}: {e}"}, is_error=True)
-            b64 = base64.b64encode(data).decode("ascii")
-            meta = {"saved": save, "filename": pname if save else None, "bytes": len(data)}
-            return {
-                "content": [
-                    {"type": "image", "data": b64, "mimeType": "image/jpeg"},
-                    {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
-                ],
-                "isError": False,
-            }
-
-        if name == "car_list_photos":
-            try:
-                fs = sorted(os.listdir(PHOTO_DIR), reverse=True)
-            except Exception:
-                fs = []
-            return self._mcp_tool_text({"files": fs, "photo_max": PHOTO_MAX})
-
-        if name == "car_set_gimbal":
-            has_pan = "pan_us" in args and args["pan_us"] is not None
-            has_tilt = "tilt_us" in args and args["tilt_us"] is not None
-            if not has_pan and not has_tilt:
-                return self._mcp_tool_text({"error": "provide pan_us and/or tilt_us"}, is_error=True)
-            res = {"ok": True}
-            for key, axis, sid in (("pan_us", "pan", 2), ("tilt_us", "tilt", 1)):
-                if args.get(key) is None:
-                    continue
-                try:
-                    us = int(float(args[key]))
-                except Exception:
-                    return self._mcp_tool_text({"error": f"invalid {key}"}, is_error=True)
-                if not (SERVO_MIN <= us <= SERVO_MAX):
-                    return self._mcp_tool_text({"error": f"{key} must be {SERVO_MIN}..{SERVO_MAX}", key: us}, is_error=True)
-                if not ROBOT.publish_servo(sid, us):
-                    return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
-                with LOCK:
-                    STATE[axis] = us
-                res[key] = us
-            return self._mcp_tool_text(res)
-
-        if name == "car_move":
-            if STATE["estopped"]:
-                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
-            try:
-                vx = float(args.get("vx", 0.0))
-                wz = float(args.get("wz", 0.0))
-                dur = float(args.get("duration_s", 0.5))
-                res = ROBOT.move_for(vx, wz, dur)
-            except Exception as e:
-                return self._mcp_tool_text({"error": f"invalid move args: {e}"}, is_error=True)
-            return self._mcp_tool_text(res, is_error=(res["stopped_reason"] == "estopped"))
-
-        if name == "car_stop":
-            ROBOT.abort_move()
-            ROBOT.set_vel(0.0, 0.0, 0.0)
-            with LOCK:
-                ROBOT.zero_left = 20
-            return self._mcp_tool_text({"ok": True, "stopped": True})
-
-        if name == "car_estop":
-            action = args.get("action")
-            if action == "engage":
-                ROBOT.abort_move()
-                with LOCK:
-                    STATE.update(estopped=True, armed=False, vx=0.0, vy=0.0, wz=0.0,
-                                 reason="緊急停用（latched）")
-                    ROBOT.zero_left = 30
-                return self._mcp_tool_text({"ok": True, "estopped": True})
-            if action == "clear":
-                with LOCK:
-                    STATE.update(estopped=False, reason="急停已由使用者明確解除")
-                return self._mcp_tool_text({"ok": True, "estopped": False})
-            return self._mcp_tool_text({"error": "action must be 'engage' or 'clear'"}, is_error=True)
-
-        return None
-
-    def _handle_mcp(self, raw_bytes):
-        try:
-            body = json.loads(raw_bytes or b"{}")
-        except Exception:
-            return self._mcp_reply(None, error={"code": -32700, "message": "Parse error"})
-        if not isinstance(body, dict):
-            return self._mcp_reply(None, error={"code": -32600, "message": "Invalid Request"})
-
-        method = body.get("method", "")
-        params = body.get("params") or {}
-        has_id = "id" in body and body["id"] is not None
-        req_id = body.get("id")
-
-        if method.startswith("notifications/") or not has_id:
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            return
-
-        if method == "initialize":
-            cver = params.get("protocolVersion") if isinstance(params, dict) else None
-            proto = cver if cver in MCP_PROTOCOLS else "2024-11-05"
-            return self._mcp_reply(req_id, {
-                "protocolVersion": proto,
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "turbopi-mcp", "version": "1.0.0"},
-            })
-
-        if method == "ping":
-            return self._mcp_reply(req_id, {})
-
-        if method == "tools/list":
-            return self._mcp_reply(req_id, {"tools": MCP_TOOLS})
-
-        if method == "tools/call":
-            if not isinstance(params, dict) or not params.get("name"):
-                return self._mcp_reply(req_id, error={"code": -32602, "message": "Missing tool name"})
-            tname = params["name"]
-            res = self._mcp_call_tool(tname, params.get("arguments") or {})
-            if res is None:
-                return self._mcp_reply(req_id, error={"code": -32602, "message": f"Unknown tool: {tname}"})
-            return self._mcp_reply(req_id, res)
-
-        if method == "resources/list":
-            return self._mcp_reply(req_id, {"resources": [{
-                "uri": "turbopi://guide",
-                "name": "TurboPi Robot Guide",
-                "description": "Kinematics, safety limits, servo conventions, and observe-move-observe workflow",
-                "mimeType": "text/markdown",
-            }]})
-
-        if method == "resources/read":
-            uri = params.get("uri") if isinstance(params, dict) else None
-            if uri == "turbopi://guide":
-                return self._mcp_reply(req_id, {"contents": [{
-                    "uri": "turbopi://guide",
-                    "mimeType": "text/markdown",
-                    "text": TURBOPI_GUIDE,
-                }]})
-            return self._mcp_reply(req_id, error={"code": -32602, "message": f"Unknown resource: {uri}"})
-
-        return self._mcp_reply(req_id, error={"code": -32601, "message": f"Method not found: {method}"})
 
     def do_POST(self):
         p = self.path.split("?")[0]
@@ -809,6 +658,15 @@ class H(BaseHTTPRequestHandler):
         return {"content": [{"type": "text", "text": json.dumps(obj, ensure_ascii=False)}],
                 "isError": is_error}
 
+    def _set_gimbal_pair(self, pan_us, tilt_us):
+        """Set both pan (id=2) and tilt (id=1) servos and update STATE."""
+        for axis, sid, us in (("pan", 2, pan_us), ("tilt", 1, tilt_us)):
+            if not ROBOT.publish_servo(sid, us):
+                return False
+            with LOCK:
+                STATE[axis] = us
+        return True
+
     def _mcp_call_tool(self, name, args):
         if not isinstance(args, dict):
             return self._mcp_tool_text({"error": "arguments must be an object"}, is_error=True)
@@ -907,6 +765,137 @@ class H(BaseHTTPRequestHandler):
                     STATE.update(estopped=False, reason="急停已由使用者明確解除")
                 return self._mcp_tool_text({"ok": True, "estopped": False})
             return self._mcp_tool_text({"error": "action must be 'engage' or 'clear'"}, is_error=True)
+
+        if name == "car_look_around":
+            raw_tilt = args.get("tilt_us")
+            try:
+                tilt_us = 1400 if raw_tilt is None else int(float(raw_tilt))
+            except Exception:
+                return self._mcp_tool_text({"error": "invalid tilt_us"}, is_error=True)
+            if not (SERVO_MIN <= tilt_us <= SERVO_MAX):
+                return self._mcp_tool_text({"error": f"tilt_us must be {SERVO_MIN}..{SERVO_MAX}", "tilt_us": tilt_us}, is_error=True)
+
+            content = []
+            frames = []
+            try:
+                for label, pan_us in (("left", 1900), ("center", 1500), ("right", 1100)):
+                    if not self._set_gimbal_pair(pan_us, tilt_us):
+                        return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
+                    time.sleep(0.42)
+                    _, data = take_photo(save=False)
+                    with LOCK:
+                        sonar = STATE["sonar"]
+                        battery = STATE["battery"]
+                    content.append({
+                        "type": "image",
+                        "data": base64.b64encode(data).decode("ascii"),
+                        "mimeType": "image/jpeg",
+                    })
+                    frames.append({
+                        "label": label,
+                        "pan_us": pan_us,
+                        "tilt_us": tilt_us,
+                        "sonar_mm": sonar,
+                        "battery_mv": battery,
+                        "bytes": len(data),
+                    })
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"car_look_around failed: {type(e).__name__}: {e}"}, is_error=True)
+            finally:
+                try:
+                    self._set_gimbal_pair(1500, 1500)
+                except Exception:
+                    pass
+
+            content.append({
+                "type": "text",
+                "text": json.dumps({"frames": frames, "tilt_us": tilt_us}, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
+
+        if name == "car_scan_surroundings":
+            if STATE["estopped"]:
+                return self._mcp_tool_text({"ok": False, "error": "estopped", "estopped": True}, is_error=True)
+
+            raw_steps = args.get("steps")
+            try:
+                steps = 4 if raw_steps is None else int(float(raw_steps))
+            except Exception:
+                return self._mcp_tool_text({"error": "invalid steps"}, is_error=True)
+            if not (2 <= steps <= 8):
+                return self._mcp_tool_text({"error": "steps must be 2..8", "steps": steps}, is_error=True)
+
+            raw_tilt = args.get("tilt_us")
+            try:
+                tilt_us = 1400 if raw_tilt is None else int(float(raw_tilt))
+            except Exception:
+                return self._mcp_tool_text({"error": "invalid tilt_us"}, is_error=True)
+            if not (SERVO_MIN <= tilt_us <= SERVO_MAX):
+                return self._mcp_tool_text({"error": f"tilt_us must be {SERVO_MIN}..{SERVO_MAX}", "tilt_us": tilt_us}, is_error=True)
+
+            raw_dur = args.get("step_duration_s")
+            if raw_dur is None:
+                step_duration_s = round(min(2.5, max(0.4, 6.2 / steps)), 2)
+            else:
+                try:
+                    step_duration_s = float(raw_dur)
+                except Exception:
+                    return self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
+                if step_duration_s != step_duration_s:
+                    return self._mcp_tool_text({"error": "invalid step_duration_s"}, is_error=True)
+            step_duration_s = round(max(0.3, min(2.5, step_duration_s)), 2)
+
+            content = []
+            frames = []
+            stopped_reason = None
+            try:
+                if not self._set_gimbal_pair(1500, tilt_us):
+                    return self._mcp_tool_text({"error": "servo publisher unavailable"}, is_error=True)
+                for i in range(steps):
+                    time.sleep(0.25)
+                    _, data = take_photo(save=False)
+                    with LOCK:
+                        sonar = STATE["sonar"]
+                        battery = STATE["battery"]
+                    content.append({
+                        "type": "image",
+                        "data": base64.b64encode(data).decode("ascii"),
+                        "mimeType": "image/jpeg",
+                    })
+                    frames.append({
+                        "step": i,
+                        "approx_deg": round(i * 360.0 / steps, 1),
+                        "sonar_mm": sonar,
+                        "battery_mv": battery,
+                        "bytes": len(data),
+                    })
+                    if i < steps - 1:
+                        mv = ROBOT.move_for(0.0, 1.60, step_duration_s)
+                        if not mv.get("ok"):
+                            stopped_reason = mv.get("stopped_reason", "interrupted")
+                            break
+            except Exception as e:
+                return self._mcp_tool_text({"error": f"car_scan_surroundings failed: {type(e).__name__}: {e}"}, is_error=True)
+            finally:
+                try:
+                    self._set_gimbal_pair(1500, 1500)
+                except Exception:
+                    pass
+
+            meta = {
+                "steps_requested": steps,
+                "steps_completed": len(frames),
+                "tilt_us": tilt_us,
+                "step_duration_s": step_duration_s,
+                "frames": frames,
+            }
+            if stopped_reason is not None:
+                meta["stopped_reason"] = stopped_reason
+            content.append({
+                "type": "text",
+                "text": json.dumps(meta, ensure_ascii=False),
+            })
+            return {"content": content, "isError": False}
 
         return None
 
