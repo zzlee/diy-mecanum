@@ -433,6 +433,7 @@ function motionTick() {
   MOTION.sonarHold = !!(sonar && sonar < MOTION.SONAR_MIN && vx > 0);   // 只擋前進
   if (MOTION.sonarHold) vx = 0;
   if (publishTwist(vx, vy, wz)) MOTION.publishes++;
+  recAction(vx, vy, wz, sonar);
 }
 
 async function motionArm() {
@@ -479,6 +480,60 @@ function motionSnapshot() {
   };
 }
 
+// ================= 錄製（畫面 + 操作，行為複製訓練資料）=================
+// 每段錄製一個目錄 recordings/<時間戳>/：
+//   frames/000001.jpg ...  相機 snapshot，約 10 fps
+//   actions.jsonl          每筆 {t(相對ms), frame, vx, vy, wz, sonar, armed}
+//   meta.json              起訖、幀數、fps、limits
+// 動作在 motionTick（150ms）取樣、畫面獨立迴圈取樣，兩者共用相對時間軸對齊。
+const REC = { on: false, dir: null, t0: 0, frame: 0, actions: 0, timer: null, lastFrame: null };
+function recSnapshot() {
+  return { on: REC.on, dir: REC.dir ? path.basename(REC.dir) : null,
+           frames: REC.frame, actions: REC.actions,
+           elapsedMs: REC.on ? Date.now() - REC.t0 : 0 };
+}
+async function recFrameLoop() {
+  if (!REC.on) return;
+  const buf = await fetchSnapshot();
+  if (REC.on && buf) {
+    REC.frame++;
+    REC.lastFrame = REC.frame;
+    const name = String(REC.frame).padStart(6, "0") + ".jpg";
+    fs.writeFile(path.join(REC.dir, "frames", name), buf, () => {});
+    fs.appendFile(path.join(REC.dir, "frames.jsonl"),
+      JSON.stringify({ t: Date.now() - REC.t0, frame: REC.frame, file: `frames/${name}` }) + "\n", () => {});
+  }
+  if (REC.on) REC.timer = setTimeout(recFrameLoop, 100);
+}
+function recStart() {
+  if (REC.on) return { code: 409, body: { ok: false, error: "已在錄製中" } };
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  REC.dir = path.join(HERE, "recordings", stamp);
+  fs.mkdirSync(path.join(REC.dir, "frames"), { recursive: true });
+  REC.on = true; REC.t0 = Date.now(); REC.frame = 0; REC.actions = 0; REC.lastFrame = null;
+  log(`🔴 開始錄製 ${stamp}`);
+  recFrameLoop();
+  return { code: 200, body: { ok: true, ...recSnapshot() } };
+}
+function recStop() {
+  if (!REC.on) return { code: 409, body: { ok: false, error: "沒有在錄製" } };
+  REC.on = false;
+  if (REC.timer) { clearTimeout(REC.timer); REC.timer = null; }
+  const meta = { startedAt: new Date(REC.t0).toISOString(), durationMs: Date.now() - REC.t0,
+                 frames: REC.frame, actions: REC.actions, limits: MOTION.LIMITS,
+                 note: "actions.jsonl: t=相對ms, vx/vy/wz=實際發布值(sonar互鎖後), frame=當下最近幀號" };
+  fs.writeFileSync(path.join(REC.dir, "meta.json"), JSON.stringify(meta, null, 2));
+  log(`⏹ 錄製結束 ${path.basename(REC.dir)}：${REC.frame} 幀 / ${REC.actions} 筆動作`);
+  return { code: 200, body: { ok: true, ...recSnapshot(), meta } };
+}
+function recAction(vx, vy, wz, sonar) {
+  if (!REC.on) return;
+  REC.actions++;
+  fs.appendFile(path.join(REC.dir, "actions.jsonl"),
+    JSON.stringify({ t: Date.now() - REC.t0, frame: REC.lastFrame, vx, vy, wz,
+                     sonar: sonar ?? null, armed: MOTION.armed }) + "\n", () => {});
+}
+
 // ================= HTTP + SSE =================
 const sse = new Set();
 function broadcast() {
@@ -492,7 +547,7 @@ function broadcast() {
     t.stale = !t.lastTs || now - t.lastTs > 5000;
     t.ageS = t.lastTs ? Math.round((now - t.lastTs) / 1000) : null;
   }
-  const payload = JSON.stringify({ ...state, ts: now, power: powerVerdict(), motion: motionSnapshot() });
+  const payload = JSON.stringify({ ...state, ts: now, power: powerVerdict(), motion: motionSnapshot(), record: recSnapshot() });
   for (const res of sse) { try { res.write(`data: ${payload}\n\n`); } catch { } }
 }
 
@@ -513,7 +568,14 @@ const server = http.createServer(async (req, res) => {
     req.on("close", () => sse.delete(res));
     return;
   }
-  if (u.pathname === "/api/state") return send(200, JSON.stringify({ ...state, power: powerVerdict(), motion: motionSnapshot() }, null, 2));
+  if (u.pathname === "/api/state") return send(200, JSON.stringify({ ...state, power: powerVerdict(), motion: motionSnapshot(), record: recSnapshot() }, null, 2));
+  if (u.pathname === "/api/record/start" && req.method === "POST") {
+    const out = recStart(); return send(out.code, JSON.stringify(out.body));
+  }
+  if (u.pathname === "/api/record/stop" && req.method === "POST") {
+    const out = recStop(); return send(out.code, JSON.stringify(out.body));
+  }
+  if (u.pathname === "/api/record/status") return send(200, JSON.stringify({ ok: true, ...recSnapshot() }));
   if (u.pathname === "/snapshot.jpg") {
     const buf = await fetchSnapshot();
     if (!buf) return send(502, Buffer.from(""));
