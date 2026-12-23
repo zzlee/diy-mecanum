@@ -128,8 +128,22 @@ function buildOnce(){
         ⚠ 實測啟動門檻（地磚）：<b>前進 20% / 後退 18% 占空比</b>，低於此會「有馬達聲但不會動」。
         實速約為命令值的 <b>1.4 倍</b>（無輪速回讀）。</div>
     </div>
+    <div style="margin-top:9px;display:flex;gap:7px;align-items:center;flex-wrap:wrap">
+      <button class="rec">🔴 開始錄製（畫面+操作）</button><span class="note recst"></span></div>
     <div class="note dst"></div>`);
   wireDrive(drv);
+  { const btn=drv.el.querySelector('.rec'), st=drv.el.querySelector('.recst');
+    btn.onclick=async()=>{ const on=btn.dataset.on==='1';
+      const r=await fetch('/api/record/'+(on?'stop':'start'),{method:'POST'});
+      const d=await r.json();
+      if(d.ok){ btn.dataset.on=on?'0':'1';
+        btn.textContent=on?'🔴 開始錄製（畫面+操作）':'⏹ 停止錄製';
+        st.textContent=on?`已存 ${d.dir}：${d.frames} 幀 / ${d.actions} 筆動作`:`錄製中 ${d.dir}…`;
+      } else st.textContent=d.error||'失敗'; };
+    setInterval(async()=>{ if(btn.dataset.on!=='1') return;
+      try{ const d=await (await fetch('/api/record/status')).json();
+        st.textContent=`錄製中 ${d.dir}：${d.frames} 幀 / ${d.actions} 筆 / ${Math.round(d.elapsedMs/1000)}s`;
+      }catch{} },2000); }
   mk('ros','🤖 ROS 堆疊 / 系統',`<div class="kv k"></div>`);
   SENSORS.forEach(t=>mk('s:'+t,'·',`<div class="bv"></div><div class="note n"></div>`));
   C['pwm'].el.querySelector('.b').onclick=askPwm;
